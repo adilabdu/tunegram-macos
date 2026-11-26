@@ -9,4 +9,4 @@ SFEED_URL = https:$(SIMPLE_SLASH)/mac-updates.telegram.org/beta/versions.xml
 SOURCE = DEBUG
 
 TYPE = -D'BETA'
-OTHER_SWIFT_FLAGS = $(TYPE)
+OTHER_SWIFT_FLAGS = $(TYPE) -D'GITHUB'

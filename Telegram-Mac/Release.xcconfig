@@ -4,4 +4,4 @@ SFEED_URL = https:$(SIMPLE_SLASH)/mac-updates.telegram.org/updates/versions.xml
 SOURCE = STABLE
 
 TYPE = -D'STABLE'
-OTHER_SWIFT_FLAGS = $(TYPE)
+OTHER_SWIFT_FLAGS = $(TYPE) -D'GITHUB'

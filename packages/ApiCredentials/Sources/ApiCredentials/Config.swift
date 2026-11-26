@@ -9,7 +9,7 @@ public final class ApiEnvironment {
     }
     
     public static var bundleId: String {
-        return "ru.keepcoder.Telegram"
+        return "app.tunegram.mac"
     }
     public static var teamId: String {
         return "6N38VWS5BX"
