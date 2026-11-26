@@ -1,0 +1,248 @@
+name: Tunegram macOS build
+
+on:
+  push:
+    branches: [tunegram]
+  workflow_dispatch:
+
+concurrency:
+  group: tunegram-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  XCODE_APP: /Applications/Xcode_26.6.app
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+  FRAMEWORK_CACHE_PREFIX: tg-frameworks-v1-macos26-xcode26.6-
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 355
+    steps:
+      - name: Disk space
+        run: df -h
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: false
+          persist-credentials: false
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s "$XCODE_APP"
+          xcodebuild -version
+          echo "cpus=$(sysctl -n hw.ncpu) mem=$(( $(sysctl -n hw.memsize) / 1073741824 ))G"
+          mkdir -p "$RUNNER_TEMP/logs"
+
+      - name: Free disk space if needed
+        run: |
+          avail=$(df -g / | awk 'NR==2 {print $4}')
+          echo "free: ${avail}G"
+          if [ "$avail" -lt 90 ]; then
+            keep=$(cd "$XCODE_APP" && pwd -P)
+            for x in /Applications/Xcode*.app; do
+              [ -L "$x" ] && continue
+              [ "$(cd "$x" && pwd -P)" = "$keep" ] && continue
+              echo "removing $x"
+              sudo rm -rf "$x" &
+            done
+            wait
+          fi
+          df -h /
+
+      - name: Submodules
+        run: |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git config --global --add url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://gitlab.com/".insteadOf "git@gitlab.com:"
+          git config --global --add url."https://gitlab.com/".insteadOf "ssh://git@gitlab.com/"
+          if ! git submodule update --init --recursive --depth 1 --jobs 6; then
+            echo "::warning::shallow submodule update failed, retrying with full history"
+            git submodule update --init --recursive --jobs 6
+          fi
+          git submodule foreach --recursive --quiet 'echo "$sha1 $displaypath"'
+          du -sh submodules third-party 2>/dev/null || true
+          df -h /
+
+      - name: Patch abseil lifetimebound (from scripts/setup_build_env.sh)
+        run: |
+          f=submodules/tg_owt/src/third_party/abseil-cpp/absl/base/attributes.h
+          if [ -f "$f" ]; then
+            /usr/bin/sed -i '' \
+              -e 's|^#define ABSL_ATTRIBUTE_LIFETIME_BOUND \[\[clang::lifetimebound\]\]|#define ABSL_ATTRIBUTE_LIFETIME_BOUND|' \
+              -e 's|^#define ABSL_ATTRIBUTE_LIFETIME_BOUND __attribute__((lifetimebound))|#define ABSL_ATTRIBUTE_LIFETIME_BOUND|' \
+              "$f"
+            grep -n '^#define ABSL_ATTRIBUTE_LIFETIME_BOUND' "$f" || true
+          else
+            echo "::warning::$f not found"
+          fi
+
+      - name: Homebrew packages
+        run: |
+          for p in cmake ninja meson nasm yasm openssl@1.1 zlib autoconf libtool automake pkg-config; do
+            if brew list --versions "$p" >/dev/null 2>&1; then
+              echo "have $(brew list --versions "$p")"
+            else
+              brew install "$p" || echo "::warning::brew install $p failed"
+            fi
+          done
+          for t in cmake ninja meson nasm yasm autoconf automake pkg-config; do
+            command -v "$t" >/dev/null || { echo "::error::$t missing"; exit 1; }
+          done
+          cmake --version | head -1
+
+      - name: Rust
+        run: |
+          if [ ! -x "$HOME/.cargo/bin/rustup" ] && ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' submodules/telegram-ios/third-party/mtproto-engine/rust-toolchain.toml)
+          echo "rust channel: $channel"
+          rustup toolchain install "$channel" --profile minimal --target aarch64-apple-darwin --target x86_64-apple-darwin
+          rustup default "$channel"
+          cargo --version
+          echo "RUST_CHANNEL=$channel" >> "$GITHUB_ENV"
+
+      - name: Rosetta
+        run: |
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          arch -x86_64 /usr/bin/true && echo "Rosetta OK"
+
+      - name: Native frameworks cache key
+        id: fwkey
+        run: |
+          hash=$( {
+            git submodule foreach --recursive --quiet 'echo "$sha1 $displaypath"'
+            git ls-files -s scripts core-xprojects
+            xcodebuild -version
+            echo "rust=$RUST_CHANNEL"
+          } | shasum -a 256 | cut -c1-40 )
+          echo "key=${FRAMEWORK_CACHE_PREFIX}${hash}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore native frameworks
+        id: fwcache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            core-xprojects/*/build
+            packages/WalletEngine/wallet_engineFFI.xcframework
+            submodules/telegram-ios/submodules/MTProtoRustEngine/MTProtoEngineFFI.xcframework
+          key: ${{ steps.fwkey.outputs.key }}
+          restore-keys: ${{ env.FRAMEWORK_CACHE_PREFIX }}
+
+      - name: Build native frameworks (scripts/configure_frameworks.sh)
+        timeout-minutes: 200
+        run: |
+          start=$(date +%s)
+          set +e
+          sh scripts/configure_frameworks.sh 2>&1 | tee "$RUNNER_TEMP/logs/frameworks.log" \
+            | { grep -E --line-buffered 'framework-stamp|time-step|error:|\*\* BUILD|BUILD (SUCCEEDED|FAILED)|^\+ lipo' || true; }
+          status=${PIPESTATUS[0]}
+          set -e
+          echo "configure_frameworks.sh exit=$status in $(( ($(date +%s) - start) / 60 )) min"
+          if [ "$status" -ne 0 ]; then
+            grep -n -E 'error:|fatal|FAILED' "$RUNNER_TEMP/logs/frameworks.log" | head -80 || true
+            tail -200 "$RUNNER_TEMP/logs/frameworks.log"
+            exit "$status"
+          fi
+          du -sh core-xprojects/*/build 2>/dev/null || true
+          df -h /
+
+      - name: Save native frameworks
+        if: steps.fwcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            core-xprojects/*/build
+            packages/WalletEngine/wallet_engineFFI.xcframework
+            submodules/telegram-ios/submodules/MTProtoRustEngine/MTProtoEngineFFI.xcframework
+          key: ${{ steps.fwkey.outputs.key }}
+
+      - name: Inject API credentials
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: python3 -I .github/tunegram/inject_api_credentials.py
+
+      - name: Build Telegram.app (Debug, ad-hoc signed)
+        timeout-minutes: 240
+        run: |
+          start=$(date +%s)
+          set +e
+          xcodebuild build \
+            -workspace Telegram-Mac.xcworkspace \
+            -scheme Telegram \
+            -configuration Debug \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            CODE_SIGN_IDENTITY=- \
+            'CODE_SIGN_IDENTITY[sdk=macosx*]=-' \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM= \
+            PROVISIONING_PROFILE_SPECIFIER= \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            GCC_GENERATE_DEBUGGING_SYMBOLS=NO \
+            2>&1 | tee "$RUNNER_TEMP/logs/xcodebuild.log" \
+            | { grep -E --line-buffered 'error:|\*\* BUILD|^Ld |^CodeSign |Killed|signal' || true; }
+          status=${PIPESTATUS[0]}
+          set -e
+          echo "xcodebuild exit=$status in $(( ($(date +%s) - start) / 60 )) min"
+          if [ "$status" -ne 0 ]; then
+            grep -n -E 'error:|fatal|FAILED|Killed' "$RUNNER_TEMP/logs/xcodebuild.log" | head -100 || true
+            tail -200 "$RUNNER_TEMP/logs/xcodebuild.log"
+            exit "$status"
+          fi
+          df -h /
+
+      - name: Package and encrypt
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          app="$RUNNER_TEMP/DerivedData/Build/Products/Debug/Telegram.app"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist"
+          codesign -dv "$app" 2>&1 | grep -E 'Identifier|Signature|TeamIdentifier|Format' || true
+          codesign --verify --deep --strict "$app" && echo "signature OK"
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          ditto "$app" "$out/Tunegram.app"
+          du -sh "$out/Tunegram.app"
+          cd "$out"
+          ditto -c -k --keepParent Tunegram.app app.zip
+          rm -rf Tunegram.app
+          umask 077
+          printf '%s' "$ARTIFACT_KEY" > k
+          /usr/bin/openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt -pass file:k -in app.zip -out app.zip.enc
+          rm -f k app.zip
+          ls -la
+
+      - name: Upload encrypted app
+        uses: actions/upload-artifact@v4
+        with:
+          name: tunegram-macos-app
+          path: ${{ runner.temp }}/out/app.zip.enc
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Disk space (end)
+        if: always()
+        run: df -h /
