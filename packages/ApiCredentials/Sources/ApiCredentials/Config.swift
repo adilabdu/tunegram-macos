@@ -22,7 +22,15 @@ public final class ApiEnvironment {
         let containerUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)?.appendingPathComponent(prefix)
         if let containerUrl = containerUrl {
             try? FileManager.default.createDirectory(at: containerUrl, withIntermediateDirectories: true, attributes: nil)
-            return containerUrl
+            if FileManager.default.isWritableFile(atPath: containerUrl.path) {
+                return containerUrl
+            }
+        }
+        // Tunegram: ad-hoc signed builds can't use the team-prefixed app group container (macOS protects it
+        // unless the signature proves the team), so fall back to the app's own Application Support folder.
+        if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.appendingPathComponent(bundleId).appendingPathComponent(prefix) {
+            try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true, attributes: nil)
+            return support
         }
         return nil
     }
